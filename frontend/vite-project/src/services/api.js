@@ -3,6 +3,7 @@
  * All keys, methods and paths match the actual backend in server.js.
  */
 
+import { API_BASE } from '../config';
 import {
   vehicles as mockVehicles,
   incidents as mockIncidents,
@@ -13,7 +14,7 @@ import {
 // ─── Config ─────────────────────────────────────────────────────────────────
 // In dev: BASE_URL is '' — Vite proxy forwards /api/* to http://localhost:1710
 // In production: set VITE_API_URL=https://your-backend.onrender.com
-export const BASE_URL = import.meta.env.VITE_API_URL || '';
+export const BASE_URL = API_BASE;
 
 // ─── Token helpers (strictly tab-isolated via sessionStorage) ─────────────────
 export const auth = {
@@ -207,7 +208,7 @@ export const authAPI = {
     const token = auth.getToken();
     const formData = new FormData();
     formData.append('photo', file);
-    const res = await fetch(`/api/auth/users/${userId}/photo`, {
+    const res = await fetch(`${BASE_URL}/api/auth/users/${userId}/photo`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
       body: formData,

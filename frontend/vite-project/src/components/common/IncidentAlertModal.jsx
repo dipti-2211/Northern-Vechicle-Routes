@@ -1,382 +1,298 @@
-import { useEffect, useState, useRef } from 'react';
+/**
+ * IncidentAlertModal.jsx — live alert toast
+ *
+ * Behaviour
+ *  1. When the site opens, the latest unacknowledged alert is shown once.
+ *  2. Whenever a new incident is reported OR an admin/officer sends an alert message,
+ *     the toast appears instantly (via Socket.IO) with a ping sound.
+ *  3. The toast starts SMALL. Click it to read the full text.
+ *  4. If you don't touch it, it fades out (transparent) after COLLAPSED_MS.
+ *     Hovering pauses the fade. An expanded toast stays until you close it.
+ *
+ * Tweak the timings here:
+ */
+import { useEffect, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import {
-  AlertTriangle, MapPin, X, ArrowRight, ShieldAlert,
-  Radio, Clock, Volume2, VolumeX, CheckCircle2, Navigation
-} from 'lucide-react';
+import { AlertTriangle, MapPin, X, ArrowRight, MessageSquare, ChevronDown } from 'lucide-react';
 import { useSocket } from '../../hooks/useSocket';
+import { alertsAPI, auth } from '../../services/api';
 
-// Play an emergency audio alarm via Web Audio API
-const playEmergencyPing = () => {
-  try {
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContext) return;
-    const ctx = new AudioContext();
-    const now = ctx.currentTime;
+const OPEN_DELAY_MS   = 1200;  // wait after page load before showing the "latest alert"
+const COLLAPSED_MS    = 6000;  // how long the small toast stays fully visible
+const FADE_MS         = 900;   // length of the fade-out
 
-    // Beep 1
-    const osc1 = ctx.createOscillator();
-    const gain1 = ctx.createGain();
-    osc1.type = 'sawtooth';
-    osc1.frequency.setValueAtTime(880, now);
-    osc1.frequency.exponentialRampToValueAtTime(1320, now + 0.12);
-    gain1.gain.setValueAtTime(0.3, now);
-    gain1.gain.exponentialRampToValueAtTime(0.01, now + 0.18);
-    osc1.connect(gain1);
-    gain1.connect(ctx.destination);
-    osc1.start(now);
-    osc1.stop(now + 0.2);
+// ── Sound ───────────────────────────────────────────────────────────────────
+// Browsers block audio until the user has clicked/tapped/typed on the page at least once.
+// We try to play immediately; if blocked, the ping is played on the very next interaction.
+let _ctx = null;
+let _pendingPing = false;
 
-    // Beep 2 (higher urgency)
-    const osc2 = ctx.createOscillator();
-    const gain2 = ctx.createGain();
-    osc2.type = 'sawtooth';
-    osc2.frequency.setValueAtTime(1174, now + 0.22);
-    osc2.frequency.exponentialRampToValueAtTime(1760, now + 0.36);
-    gain2.gain.setValueAtTime(0.35, now + 0.22);
-    gain2.gain.exponentialRampToValueAtTime(0.01, now + 0.42);
-    osc2.connect(gain2);
-    gain2.connect(ctx.destination);
-    osc2.start(now + 0.22);
-    osc2.stop(now + 0.45);
-  } catch {
-    // AudioContext blocked by browser autoplay policy until user gesture
-  }
+const beep = (ctx) => {
+  const now = ctx.currentTime;
+  [[880, 1320, 0], [1174, 1760, 0.22]].forEach(([f0, f1, off]) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f0, now + off);
+    osc.frequency.exponentialRampToValueAtTime(f1, now + off + 0.14);
+    gain.gain.setValueAtTime(0.25, now + off);
+    gain.gain.exponentialRampToValueAtTime(0.01, now + off + 0.22);
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start(now + off); osc.stop(now + off + 0.25);
+  });
 };
+
+const playPing = () => {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!_ctx) _ctx = new AC();
+    if (_ctx.state === 'running') { beep(_ctx); return; }
+    _ctx.resume().then(() => {
+      if (_ctx.state === 'running') beep(_ctx); else armPendingPing();
+    }).catch(armPendingPing);
+  } catch { /* audio unsupported */ }
+};
+
+const armPendingPing = () => {
+  if (_pendingPing) return;
+  _pendingPing = true;
+  const fire = () => {
+    _pendingPing = false;
+    ['pointerdown', 'keydown', 'touchstart'].forEach(e => window.removeEventListener(e, fire));
+    try { _ctx?.resume().then(() => beep(_ctx)); } catch { /* ignore */ }
+  };
+  ['pointerdown', 'keydown', 'touchstart'].forEach(e => window.addEventListener(e, fire, { once: true }));
+};
+
+// ── Normalise anything the backend sends into one shape ─────────────────────
+const toToast = (data, kind) => {
+  const id = String(data._id || data.id || `t-${Date.now()}`);
+  const time = new Date(data.createdAt || Date.now())
+    .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  // Plain alert / message sent by an admin or officer (has no road_segment)
+  if (kind === 'message') {
+    const from = data.createdBy || 'Control Room';
+    return {
+      id, kind, time,
+      title: `Message from ${from}`,
+      severity: (data.severity || 'HIGH').toUpperCase(),
+      district: data.district || '',
+      text: data.message || 'New alert',
+      regional: data.regionalMessage || '',
+      lat: null, lon: null,
+    };
+  }
+
+  // Road incident reported by a field officer
+  const type = (data.incident_type || data.type || 'Hazard').replace(/_/g, ' ').toUpperCase();
+  const road = data.road_name || data.road_segment_id?.road_name || 'NER Corridor';
+  const district = data.district || data.road_segment_id?.district || '';
+  const geo = data.location?.coordinates;
+  let lat = Array.isArray(geo) ? parseFloat(geo[1]) : parseFloat(data.latitude ?? data.lat);
+  let lon = Array.isArray(geo) ? parseFloat(geo[0]) : parseFloat(data.longitude ?? data.lon);
+  if (!isFinite(lat) || !isFinite(lon) || lat === 0 || lon === 0) { lat = null; lon = null; }
+
+  return {
+    id, kind: 'incident', time,
+    title: type,
+    severity: (data.road_block === 'full' ? 'CRITICAL' : data.road_block === 'partial' ? 'HIGH' : 'MODERATE'),
+    road, district,
+    blockage: (data.road_block || '').toLowerCase(),
+    officer: data.field_officer_name || data.createdBy || 'Field Officer',
+    slope: data.slope ?? data.slope_deg,
+    rain: data.rainfall_mm,
+    text: data.description || data.message || `Road hazard reported on ${road}.`,
+    lat, lon,
+  };
+};
+
+let _shownOnOpen = false; // once per page load
 
 export const IncidentAlertModal = () => {
   const { socket } = useSocket();
   const navigate = useNavigate();
-  const [activeAlert, setActiveAlert] = useState(null);
-  const [isPaused, setIsPaused] = useState(false);
-  const timerRef = useRef(null);
+  const [toast, setToast] = useState(null);
+  const [expanded, setExpanded] = useState(false);
+  const [fading, setFading] = useState(false);
+  const [paused, setPaused] = useState(false);
 
-  // Request browser desktop notification permission once on mount
-  useEffect(() => {
-    if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission();
+  const show = useCallback((t) => {
+    setToast(t); setExpanded(false); setFading(false); setPaused(false);
+    playPing();
+    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+      try { new Notification(`🚨 ${t.title}`, { body: t.text, icon: '/favicon.svg', tag: 'sih-alert' }); } catch { /* ignore */ }
     }
   }, []);
 
+  const close = useCallback(() => { setToast(null); setExpanded(false); setFading(false); }, []);
+
+  // Ask for desktop-notification permission (used when the tab is in the background)
+  useEffect(() => {
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+  }, []);
+
+  // 1) Show the latest unacknowledged alert once when the site opens
+  useEffect(() => {
+    if (_shownOnOpen) return;
+    _shownOnOpen = true;
+    const t = setTimeout(async () => {
+      try {
+        const list = await alertsAPI.getAll('acknowledged=false');
+        const latest = Array.isArray(list) ? list[0] : null;
+        if (latest) show(toToast(latest, latest.type === 'INCIDENT' ? 'incident' : 'message'));
+      } catch { /* backend asleep or unreachable — stay silent */ }
+    }, OPEN_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [show]);
+
+  // 2) Live events
   useEffect(() => {
     const s = socket?.current || socket;
+    if (!s || typeof s.on !== 'function') return;
 
-    const handleIncident = (data) => {
-      if (!data) return;
-      const id = data._id || data.id || `inc-${Date.now()}`;
+    const onIncident = (d) => d && show(toToast(d, 'incident'));
+    // road-incident reports ALSO create an Alert (type INCIDENT) → skip it, incident_created already covers it
+    const onAlert = (d) => { if (d && d.type !== 'INCIDENT') show(toToast(d, 'message')); };
 
-      playEmergencyPing();
-
-      const type = (data.incident_type || data.type || data.title || 'Hazard').replace(/_/g, ' ').toUpperCase();
-      const road = data.road_name || data.road_segment_id?.road_name || data.road || 'NER Corridor';
-      const district = data.district || data.road_segment_id?.district || 'North East Region';
-      const blockage = (data.road_block || data.blockage || 'partial').toLowerCase();
-      const officer = data.field_officer_name || data.reportedBy || data.officer || 'Field Officer';
-      const slope = data.slope ?? data.slope_deg;
-      const rain = data.rainfall_mm ?? data.rainfall;
-      const description = data.description || data.message || `Immediate road hazard reported on ${road}. Proceed with caution or follow detour.`;
-
-      // Safely extract coordinates — handle GeoJSON [lon,lat], plain fields, and transposed values
-      let lat, lon;
-      const geoCoords = data.location?.coordinates;
-      if (Array.isArray(geoCoords) && geoCoords.length >= 2) {
-        // GeoJSON stores [longitude, latitude]
-        lon = parseFloat(geoCoords[0]);
-        lat = parseFloat(geoCoords[1]);
-      } else {
-        lat = parseFloat(data.latitude ?? data.lat ?? 0);
-        lon = parseFloat(data.longitude ?? data.lon ?? 0);
-      }
-      // Sanity-check: swap if values look transposed (lat for NE India is ~20–30)
-      if (!isFinite(lat) || !isFinite(lon) || (Math.abs(lon) <= 90 && Math.abs(lat) > Math.abs(lon) && Math.abs(lat) > 90)) {
-        [lat, lon] = [lon, lat];
-      }
-      // Final fallback to NE India centre if still invalid
-      if (!isFinite(lat) || lat === 0) lat = 25.5;
-      if (!isFinite(lon) || lon === 0) lon = 92.5;
-
-      const alertObj = {
-        id,
-        type,
-        road,
-        district,
-        blockage,
-        officer,
-        slope,
-        rain,
-        description,
-        lat,
-        lon,
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-
-      setActiveAlert(alertObj);
-
-      // Desktop system notification
-      if ('Notification' in window && Notification.permission === 'granted') {
-        try {
-          new Notification(`🚨 Emergency Hazard Alert: ${type}`, {
-            body: `${road} (${district}) — Blockage: ${blockage.toUpperCase()}`,
-            icon: '/favicon.ico',
-          });
-        } catch { /* browser block */ }
-      }
+    // Chat text from an admin / officer (skip our own messages and when the Chat page is open)
+    const onChat = ({ message: m } = {}) => {
+      if (!m || window.location.pathname.startsWith('/chat')) return;
+      const me = auth.getUser() || {};
+      const mine = [me.id, me._id, me.userId].filter(Boolean).map(String);
+      if (mine.includes(String(m.senderId))) return;
+      show(toToast({
+        _id: m._id, createdAt: m.createdAt, createdBy: m.senderName,
+        message: m.text || '📷 Photo attached', severity: 'MODERATE',
+      }, 'message'));
     };
 
-    if (s && typeof s.on === 'function') {
-      s.on('incident_created', handleIncident);
-      s.on('alert_created', handleIncident);
-    }
-
-    // Local custom event listener for immediate form submissions or test triggers
-    const onCustomIncident = (e) => {
-      if (e.detail) handleIncident(e.detail);
-    };
-    window.addEventListener('incident_created', onCustomIncident);
-    window.addEventListener('incident_reported', onCustomIncident);
-
+    s.on('incident_created', onIncident);
+    s.on('alert_created', onAlert);
+    s.on('new_chat_message', onChat);
+    const onLocal = (e) => e.detail && onIncident(e.detail);
+    window.addEventListener('incident_created', onLocal);
+    window.addEventListener('incident_reported', onLocal);
     return () => {
-      if (s && typeof s.off === 'function') {
-        s.off('incident_created', handleIncident);
-        s.off('alert_created', handleIncident);
-      }
-      window.removeEventListener('incident_created', onCustomIncident);
-      window.removeEventListener('incident_reported', onCustomIncident);
+      s.off('incident_created', onIncident);
+      s.off('alert_created', onAlert);
+      s.off('new_chat_message', onChat);
+      window.removeEventListener('incident_created', onLocal);
+      window.removeEventListener('incident_reported', onLocal);
     };
-  }, [socket]);
+  }, [socket, show]);
 
-  // Auto-dismiss after 14 seconds unless hovered
+  // 3) Auto-fade (only while collapsed and not hovered)
   useEffect(() => {
-    if (!activeAlert) return;
-    if (isPaused) {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      return;
-    }
+    if (!toast || expanded || paused) return;
+    const t1 = setTimeout(() => setFading(true), COLLAPSED_MS);
+    const t2 = setTimeout(close, COLLAPSED_MS + FADE_MS);
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, [toast, expanded, paused, close]);
 
-    timerRef.current = setTimeout(() => {
-      setActiveAlert(null);
-    }, 14000);
+  if (!toast) return null;
 
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, [activeAlert, isPaused]);
+  const isMsg = toast.kind === 'message';
+  const Icon = isMsg ? MessageSquare : AlertTriangle;
+  const accent = toast.severity === 'CRITICAL' ? '#dc2626' : toast.severity === 'HIGH' ? '#ea580c' : '#d97706';
+  const place = isMsg ? toast.district : [toast.road, toast.district].filter(Boolean).join(' · ');
 
-  if (!activeAlert) return null;
-
-  const isFullBlock = activeAlert.blockage === 'full';
+  const goToMap = () => {
+    const loc = encodeURIComponent(place);
+    navigate(`/planner?focusLat=${toast.lat}&focusLon=${toast.lon}&incidentId=${encodeURIComponent(toast.id)}` +
+      `&incidentLoc=${loc}&incidentType=${encodeURIComponent(toast.title)}&desc=${encodeURIComponent(toast.text)}&zoom=16`);
+    close();
+  };
 
   return (
     <div
       style={{
-        position: 'fixed',
-        top: 16,
-        right: 16,
-        zIndex: 999999,
-        width: 'calc(100vw - 32px)',
-        maxWidth: 340,
-        pointerEvents: 'auto',
+        position: 'fixed', top: 16, right: 16, zIndex: 999999,
+        width: 'calc(100vw - 32px)', maxWidth: expanded ? 360 : 320,
+        opacity: fading ? 0 : 1,
+        transform: fading ? 'translateY(-6px)' : 'translateY(0)',
+        transition: `opacity ${FADE_MS}ms ease, transform ${FADE_MS}ms ease, max-width .2s ease`,
         animation: 'slideInRight 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
       }}
-      onMouseEnter={() => setIsPaused(true)}
-      onMouseLeave={() => setIsPaused(false)}
+      onMouseEnter={() => { setPaused(true); setFading(false); }}
+      onMouseLeave={() => setPaused(false)}
     >
       <div
+        onClick={() => !expanded && setExpanded(true)}
         style={{
-          background: 'var(--surface, #ffffff)',
-          borderRadius: 10,
-          boxShadow: '0 10px 28px rgba(220, 38, 38, 0.25), 0 4px 10px rgba(0, 0, 0, 0.10)',
-          border: '1.5px solid #ef4444',
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
+          background: 'var(--surface, #fff)', borderRadius: 12, overflow: 'hidden',
+          borderLeft: `4px solid ${accent}`,
+          boxShadow: '0 10px 28px rgba(15,23,42,0.18), 0 2px 6px rgba(15,23,42,0.08)',
+          cursor: expanded ? 'default' : 'pointer',
         }}
       >
-        {/* Urgent Header Banner — compact */}
-        <div
-          style={{
-            background: 'linear-gradient(135deg, #dc2626 0%, #b91c1c 100%)',
-            padding: '6px 10px',
-            color: '#ffffff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: '50%',
-                background: '#ffffff',
-                boxShadow: '0 0 6px #ffffff',
-                display: 'inline-block',
-                animation: 'pulse-danger 1.5s infinite',
-                flexShrink: 0,
-              }}
-            />
-            <Radio size={11} className="spin" />
-            <span style={{ fontSize: '0.67rem', fontWeight: 900, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-              LIVE HAZARD ALERT
-            </span>
-            <span style={{ fontSize: '0.63rem', opacity: 0.82, display: 'flex', alignItems: 'center', gap: 2, marginLeft: 2 }}>
-              <Clock size={9} /> {activeAlert.time}
-            </span>
-          </div>
-
-          <button
-            onClick={() => setActiveAlert(null)}
-            style={{
-              background: 'rgba(255, 255, 255, 0.18)',
-              border: 'none',
-              borderRadius: '50%',
-              width: 20,
-              height: 20,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-              color: '#ffffff',
-              transition: 'background 0.15s',
-              flexShrink: 0,
-            }}
-            title="Dismiss Alert"
-          >
-            <X size={12} />
-          </button>
-        </div>
-
-        {/* Content Body — compact */}
-        <div style={{ padding: '9px 11px' }}>
-          {/* Headline & Blockage Badge */}
-          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: '0.85rem', fontWeight: 800, color: 'var(--ink, #0f172a)', lineHeight: 1.2 }}>
-                {activeAlert.type}
-              </div>
-              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#dc2626', marginTop: 2, display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
-                <MapPin size={11} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '120px' }}>{activeAlert.road}</span>
-                <span style={{ color: 'var(--text-secondary, #64748b)', fontWeight: 500, flexShrink: 0 }}>· {activeAlert.district}</span>
-              </div>
+        {/* Header row — always visible */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '9px 10px 9px 12px' }}>
+          <Icon size={16} color={accent} style={{ flexShrink: 0 }} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--ink, #0f172a)', lineHeight: 1.2,
+                          overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {toast.title}
             </div>
-
-            <span
-              style={{
-                fontSize: '0.6rem',
-                fontWeight: 800,
-                padding: '2px 5px',
-                borderRadius: 4,
-                background: isFullBlock ? '#fee2e2' : '#fef3c7',
-                color: isFullBlock ? '#b91c1c' : '#b45309',
-                border: `1px solid ${isFullBlock ? '#f87171' : '#f59e0b'}`,
-                whiteSpace: 'nowrap',
-                textTransform: 'uppercase',
-                flexShrink: 0,
-              }}
-            >
-              {isFullBlock ? '⛔ Blocked' : '⚠️ Partial'}
-            </span>
-          </div>
-
-          {/* Description */}
-          <div style={{ fontSize: '0.71rem', color: 'var(--text-secondary, #475569)', lineHeight: 1.38, marginTop: 5 }}>
-            {activeAlert.description}
-          </div>
-
-          {/* Geotechnical Quick Badges */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              marginTop: 6,
-              padding: '4px 7px',
-              borderRadius: 6,
-              background: 'var(--surface-elevated, #f8fafc)',
-              border: '1px solid var(--line, #e2e8f0)',
-              fontSize: '0.65rem',
-              color: 'var(--text-secondary, #64748b)',
-              flexWrap: 'wrap',
-            }}
-          >
-            {activeAlert.slope != null && (
-              <span>🏔 <strong style={{ color: 'var(--ink, #0f172a)' }}>{activeAlert.slope}°</strong></span>
+            {!expanded && (
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary, #64748b)', marginTop: 1,
+                            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {place || toast.text} · <span style={{ color: accent, fontWeight: 700 }}>tap to read</span>
+              </div>
             )}
-            {activeAlert.rain != null && (
-              <span>🌧 <strong style={{ color: 'var(--ink, #0f172a)' }}>{activeAlert.rain}mm</strong></span>
-            )}
-            <span>👤 <strong style={{ color: 'var(--ink, #0f172a)' }}>{activeAlert.officer}</strong></span>
           </div>
-
-          {/* Action links — plain text, no button box */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 }}>
-            {/* "View" deep-links into /planner with exact incident coords */}
-            <button
-              onClick={() => {
-                setActiveAlert(null);
-                const locStr = [activeAlert.road, activeAlert.district].filter(Boolean).join(', ');
-                navigate(
-                  `/planner?focusLat=${activeAlert.lat}&focusLon=${activeAlert.lon}` +
-                  `&incidentId=${encodeURIComponent(activeAlert.id)}` +
-                  `&incidentLoc=${encodeURIComponent(locStr)}` +
-                  `&incidentType=${encodeURIComponent(activeAlert.type)}` +
-                  `&desc=${encodeURIComponent(activeAlert.description)}` +
-                  `&zoom=16`
-                );
-              }}
-              style={{
-                background: 'none',
-                border: 'none',
-                padding: 0,
-                cursor: 'pointer',
-                color: '#2563eb',
-                fontSize: '0.72rem',
-                fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 3,
-              }}
-            >
-              <MapPin size={11} /> View
+          <span style={{ fontSize: '0.62rem', color: 'var(--text-secondary, #94a3b8)', flexShrink: 0 }}>{toast.time}</span>
+          {expanded ? (
+            <button onClick={(e) => { e.stopPropagation(); close(); }} title="Close"
+              style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex' }}>
+              <X size={15} color="#64748b" />
             </button>
-
-            <button
-              onClick={() => {
-                setActiveAlert(null);
-                navigate('/incidents');
-              }}
-              style={{
-                background: 'none',
-                border: 'none',
-                padding: 0,
-                cursor: 'pointer',
-                color: 'var(--text-secondary, #64748b)',
-                fontSize: '0.72rem',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 3,
-              }}
-            >
-              All Incidents <ArrowRight size={11} />
-            </button>
-          </div>
+          ) : <ChevronDown size={14} color="#94a3b8" />}
         </div>
 
-        {/* Auto-Dismiss Progress Bar */}
-        <div style={{ height: 3, width: '100%', background: '#fee2e2' }}>
-          <div
-            style={{
-              height: '100%',
-              background: '#ef4444',
-              width: isPaused ? '100%' : '0%',
-              transition: isPaused ? 'none' : 'width 14s linear',
-            }}
-          />
-        </div>
+        {/* Full details — only after click */}
+        {expanded && (
+          <div style={{ padding: '0 12px 11px 12px' }}>
+            {place && (
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: accent, display: 'flex', alignItems: 'center', gap: 4, marginBottom: 5 }}>
+                <MapPin size={11} /> {place}
+              </div>
+            )}
+            <div style={{ fontSize: '0.8rem', color: 'var(--ink, #1e293b)', lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>
+              {toast.text}
+            </div>
+            {toast.regional && (
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary, #475569)', marginTop: 6, lineHeight: 1.4 }}>
+                {toast.regional}
+              </div>
+            )}
+            {!isMsg && (
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 8, fontSize: '0.68rem', color: 'var(--text-secondary, #64748b)' }}>
+                {toast.blockage && <span>🚧 <strong>{toast.blockage}</strong> block</span>}
+                {toast.slope != null && <span>🏔 <strong>{toast.slope}°</strong></span>}
+                {toast.rain != null && <span>🌧 <strong>{toast.rain}mm</strong></span>}
+                <span>👤 <strong>{toast.officer}</strong></span>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 9 }}>
+              {toast.lat != null ? (
+                <button onClick={goToMap} style={linkBtn('#2563eb')}><MapPin size={11} /> View on map</button>
+              ) : <span />}
+              <button onClick={() => { close(); navigate(isMsg ? '/alerts' : '/incidents'); }} style={linkBtn('#64748b')}>
+                {isMsg ? 'All alerts' : 'All incidents'} <ArrowRight size={11} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
 };
+
+const linkBtn = (color) => ({
+  background: 'none', border: 'none', padding: 0, cursor: 'pointer', color,
+  fontSize: '0.72rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 3,
+});

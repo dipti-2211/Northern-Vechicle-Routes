@@ -9,6 +9,7 @@ import { getLandslideRisk, vehiclesAPI, auth } from '../../services/api';
 import demoLocations from '../../data/demoLocations.json';
 import { useSocket } from '../../hooks/useSocket';
 import { NER_ROAD_SEGMENTS } from './RiskPolyline';
+import { API_BASE } from '../../config';
 
 // ---------------------------------------------------------------------------
 // NER_ROAD_SEGMENTS imported from RiskPolyline.jsx (single source of truth)
@@ -232,7 +233,7 @@ export const MapPanel = ({ userCoords = null, activeRoute = null }) => {
   // Poll backend for live road segments every 30 s (with is_new flag)
   useEffect(() => {
     let cancelled = false;
-    const BASE = import.meta.env.VITE_API_URL || 'http://localhost:1710';
+    const BASE = API_BASE;
     const fetchSegments = async () => {
       try {
         const r = await fetch(`${BASE}/api/road-segments`);
@@ -580,7 +581,7 @@ export const MapPanel = ({ userCoords = null, activeRoute = null }) => {
               )}
               {inc.photo && (
                 <img
-                  src={`${import.meta.env.VITE_API_URL || 'http://localhost:1710'}${inc.photo}`}
+                  src={`${API_BASE}${inc.photo}`}
                   alt="Incident photo"
                   style={{ width: '100%', borderRadius: 6, marginBottom: 6, maxHeight: 120, objectFit: 'cover' }}
                   onError={(e) => { e.target.style.display = 'none'; }}

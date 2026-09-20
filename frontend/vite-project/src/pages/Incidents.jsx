@@ -10,6 +10,7 @@
  *            synced automatically when the browser goes online.
  */
 import { incidents as initialMockIncidents } from '../data/mockData';
+import { API_BASE, assetUrl } from '../config';
 import { Badge } from '../components/common/Badge';
 import { PageHeader } from '../components/common/PageHeader';
 import { useNavigate } from 'react-router-dom';
@@ -100,7 +101,7 @@ const formatLiveIncident = (item) => {
     description: item.description,
     slope: item.slope ?? item.slope_deg,
     rainfall: item.rainfall_mm,
-    photoUrl: item.photo_url || item.photoUrl || null,
+    photoUrl: assetUrl(item.photo_url || item.photoUrl || null),
     lat,
     lon,
   };
@@ -564,7 +565,7 @@ export const Incidents = () => {
   const loadIncidents = useCallback(async () => {
     setLoadingLive(true);
     try {
-      const baseUrl = import.meta.env.VITE_API_URL || '';
+      const baseUrl = API_BASE;
       const res = await fetch(`${baseUrl}/api/road-incidents`);
       const data = await res.json();
       if (data.success && Array.isArray(data.incidents) && data.incidents.length > 0) {

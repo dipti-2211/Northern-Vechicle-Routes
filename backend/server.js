@@ -138,7 +138,9 @@ io.on("connection", (socket) => {
 app.set("io", io);
 
 // ── Security ──────────────────────────────────────────────────────────────
-app.use(helmet());
+// crossOriginResourcePolicy must be "cross-origin": the frontend (a different Render
+// domain) loads incident photos / profile pictures from this server's /uploads.
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 
 // ── CORS ──────────────────────────────────────────────────────────────────
 const allowedOrigins = [

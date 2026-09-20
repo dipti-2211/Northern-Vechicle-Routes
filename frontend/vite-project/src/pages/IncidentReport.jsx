@@ -21,10 +21,11 @@ import {
 import { PageHeader } from '../components/common/PageHeader';
 import toast from 'react-hot-toast';
 import { auth, BASE_URL, ensureToken } from '../services/api';
+import { API_BASE } from '../config';
 
 // Always use the Vite proxy path in dev, or the real API_URL in prod
 // This ensures the auth header is sent correctly through the proxy
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+// API_BASE comes from ../config
 
 const HAZARD_TO_TYPE = {
   landslide:   'LANDSLIDE',

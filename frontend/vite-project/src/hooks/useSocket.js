@@ -24,7 +24,7 @@
 import { useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
 
-const SOCKET_URL = import.meta.env.VITE_API_URL || 'http://localhost:1710';
+import { SOCKET_URL } from '../config';
 
 // ── Module-level singleton ─────────────────────────────────────────────────
 let _socket   = null;
