@@ -10,7 +10,9 @@ import { PageHeader } from '../components/common/PageHeader';
 import { Badge } from '../components/common/Badge';
 import toast from 'react-hot-toast';
 
-const BASE = import.meta.env.VITE_API_URL || 'http://localhost:1710';
+import { API_BASE } from '../config';
+
+const BASE = API_BASE;
 
 const QUICK_PROMPTS = [
   "Casualties or injuries reported?",
@@ -384,7 +386,7 @@ export const Chat = () => {
   const handleQuickRoleSwitch = async (targetRole) => {
     try {
       if (targetRole === 'FIELD_OFFICER') {
-        const res = await fetch('/api/auth/login', {
+        const res = await fetch(`${BASE}/api/auth/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId: 'OFC-1042', password: 'officer123', role: 'FIELD_OFFICER' })
@@ -395,7 +397,7 @@ export const Chat = () => {
           toast.success('Switched this tab to Field Officer (Masoom Singh)');
         }
       } else {
-        const res = await fetch('/api/auth/login', {
+        const res = await fetch(`${BASE}/api/auth/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId: 'admin', password: 'admin123', role: 'ADMIN' })

@@ -10,6 +10,7 @@ import {
   Users, UserCheck, UserX, Edit2, RefreshCw, Search, ChevronDown, X, Save, UserCircle,
 } from 'lucide-react';
 import { authAPI, auth } from '../services/api';
+import { assetUrl } from '../config';
 import { PageHeader } from '../components/common/PageHeader';
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -145,7 +146,7 @@ const ProfileViewModal = ({ user, onClose }) => {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
               {user.profilePhotoUrl ? (
-                <img src={user.profilePhotoUrl} alt="profile"
+                <img src={assetUrl(user.profilePhotoUrl)} alt="profile"
                   style={{ width: 52, height: 52, borderRadius: '50%', objectFit: 'cover', border: '2px solid rgba(255,255,255,0.4)' }} />
               ) : (
                 <div style={{ width: 52, height: 52, borderRadius: '50%', background: 'rgba(255,255,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '1.2rem', border: '2px solid rgba(255,255,255,0.35)' }}>{initials}</div>
@@ -377,7 +378,7 @@ const PersonnelRow = ({ user, onEdit, onView, onToggleStatus, acting }) => {
       {/* Photo */}
       <td style={{ padding: '10px 12px', width: 48 }}>
         {user.profilePhotoUrl ? (
-          <img src={user.profilePhotoUrl} alt=""
+          <img src={assetUrl(user.profilePhotoUrl)} alt=""
             style={{ width: 36, height: 36, borderRadius: '50%', objectFit: 'cover', border: '2px solid var(--line)' }} />
         ) : (
           <div style={{

@@ -4,7 +4,8 @@
  * 4 distinct card layouts alternating across the grid.
  */
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { api, auth, alertsAPI, ensureToken } from '../services/api';
+import { api, auth, alertsAPI, ensureToken, BASE_URL } from '../services/api';
+import { assetUrl } from '../config';
 import { PageHeader } from '../components/common/PageHeader';
 import { useUserLocation } from '../hooks/useUserLocation';
 import { useSocket } from '../hooks/useSocket';
@@ -184,7 +185,7 @@ const DetailModal = ({ alert, onClose }) => {
           {!isML && (
             <>
               {alert.photoUrl && (
-                <img src={alert.photoUrl} alt="Scene" style={{ width: '100%', maxHeight: 200, objectFit: 'cover', borderRadius: 10, marginBottom: 12, border: '1px solid var(--line)' }} />
+                <img src={assetUrl(alert.photoUrl)} alt="Scene" style={{ width: '100%', maxHeight: 200, objectFit: 'cover', borderRadius: 10, marginBottom: 12, border: '1px solid var(--line)' }} />
               )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 16 }}>
                 {[{ label: 'Deaths', value: alert.deaths ?? '—' }, { label: 'Injuries', value: alert.injuries ?? '—' }].map(({ label, value }) => (
@@ -576,7 +577,7 @@ export const Alerts = () => {
     try {
       const token = await ensureToken(true);
       const regionalMsg = REGIONAL[createForm.regionalLang]?.[createForm.severity] || '';
-      const res = await fetch('/api/alerts', {
+      const res = await fetch(`${BASE_URL}/api/alerts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
